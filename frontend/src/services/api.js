@@ -4,7 +4,7 @@ const RAW_BASE_URL = import.meta.env.VITE_API_BASE_URL || (import.meta.env.DEV ?
 if (!RAW_BASE_URL && typeof console !== 'undefined') {
   console.error('VITE_API_BASE_URL is not configured. Set it to your deployed backend URL.');
 }
-export const API_BASE_URL = RAW_BASE_URL.replace(/\/+$/, '');
+export const API_BASE_URL = RAW_BASE_URL.trim().replace(/\/+$/, '').replace(/\/api$/i, '');
 export const TOKEN_STORAGE_KEY = 'planner_access_token';
 
 const api = axios.create({
