@@ -2,8 +2,6 @@
 
 An intelligent, full-stack daily life planning application that organizes tasks and routines into deterministic, conflict-checked schedule previews, helps users understand their dashboard and schedules, and preserves real user data. The assistant can propose planner changes for explicit confirmation; broader general conversation is an additional capability.
 
-> **Current Status:** Phases 1-10 are complete in the original roadmap. Final audit fixes include analytics date validation, authenticated CSV downloads, calendar range filtering, alert dismissal styling, unknown-route handling, security headers, and production JWT-secret startup enforcement. Deployment remains external-infrastructure work.
-
 ---
 
 ## Key Features
