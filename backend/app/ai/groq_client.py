@@ -8,6 +8,7 @@ import httpx
 from pydantic import BaseModel, ValidationError
 
 from app.config import Settings
+from app.monitoring.metrics import AI_ERRORS_TOTAL, LLM_TOKENS_TOTAL
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
@@ -55,6 +56,26 @@ def _safe_error_details(response: httpx.Response, api_key: str) -> str:
     return message[:600]
 
 
+def _record_token_usage(data: Dict[str, Any], model: str) -> None:
+    """Record LLM token counts only when valid integer usage data is returned."""
+    usage = data.get("usage")
+    if not isinstance(usage, dict):
+        return
+    mapping = (
+        ("prompt_tokens", "input"),
+        ("completion_tokens", "output"),
+        ("total_tokens", "total"),
+    )
+    for field, token_type in mapping:
+        value = usage.get(field)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            LLM_TOKENS_TOTAL.labels(
+                provider="groq",
+                model=model,
+                token_type=token_type,
+            ).inc(value)
+
+
 def _extract_json_object(raw_text: str) -> Dict[str, Any]:
     text = raw_text.strip()
     # Strip optional markdown code fences if a model adds them
@@ -93,6 +114,7 @@ class GroqClient:
         response_model: Type[T],
     ) -> T:
         if not self.is_configured:
+            AI_ERRORS_TOTAL.labels(provider="groq", error_type="not_configured").inc()
             raise AINotConfiguredError("GROQ_API_KEY is not configured.")
 
         headers = {
@@ -126,6 +148,7 @@ class GroqClient:
                     if attempt < max_attempts:
                         time.sleep(min(0.5 * attempt, 1.5))
                         continue
+                    AI_ERRORS_TOTAL.labels(provider="groq", error_type="rate_limit").inc()
                     raise last_error
 
                 if response.status_code >= 500:
@@ -141,6 +164,7 @@ class GroqClient:
                     if attempt < max_attempts:
                         time.sleep(min(0.5 * attempt, 1.5))
                         continue
+                    AI_ERRORS_TOTAL.labels(provider="groq", error_type="http_5xx").inc()
                     raise last_error
 
                 if response.status_code >= 400:
@@ -150,6 +174,7 @@ class GroqClient:
                         response.status_code,
                         details,
                     )
+                    AI_ERRORS_TOTAL.labels(provider="groq", error_type="http_4xx").inc()
                     raise AIServiceError(
                         f"Groq API rejected request (HTTP {response.status_code}): {details}"
                     )
@@ -157,11 +182,15 @@ class GroqClient:
                 try:
                     data = response.json()
                 except ValueError as exc:
+                    AI_ERRORS_TOTAL.labels(provider="groq", error_type="validation_error").inc()
                     raise AIResponseValidationError(
                         "Groq API returned a response that was not valid JSON."
                     ) from exc
                 if not isinstance(data, dict):
+                    AI_ERRORS_TOTAL.labels(provider="groq", error_type="validation_error").inc()
                     raise AIResponseValidationError("Groq API response must be a JSON object.")
+
+                _record_token_usage(data, self.settings.groq_model)
 
                 choices = data.get("choices")
                 if (
@@ -169,30 +198,40 @@ class GroqClient:
                     or not choices
                     or not isinstance(choices[0], dict)
                 ):
+                    AI_ERRORS_TOTAL.labels(provider="groq", error_type="validation_error").inc()
                     raise AIResponseValidationError(
                         "Groq API response did not contain a valid choice."
                     )
                 message = choices[0].get("message")
                 if not isinstance(message, dict):
+                    AI_ERRORS_TOTAL.labels(provider="groq", error_type="validation_error").inc()
                     raise AIResponseValidationError("Groq API choice did not contain a valid message.")
                 content = message.get("content")
                 if not isinstance(content, str) or not content.strip():
+                    AI_ERRORS_TOTAL.labels(provider="groq", error_type="validation_error").inc()
                     raise AIResponseValidationError(
                         "Groq API message did not contain structured content."
                     )
-                parsed = _extract_json_object(content)
+                try:
+                    parsed = _extract_json_object(content)
+                except AIResponseValidationError:
+                    AI_ERRORS_TOTAL.labels(provider="groq", error_type="validation_error").inc()
+                    raise
                 try:
                     return response_model.model_validate(parsed)
                 except ValidationError as exc:
+                    AI_ERRORS_TOTAL.labels(provider="groq", error_type="validation_error").inc()
                     raise AIResponseValidationError(
                         "Groq API returned JSON that failed schema validation."
                     ) from exc
 
             except (httpx.TimeoutException, httpx.TransportError) as exc:
+                error_type = "timeout" if isinstance(exc, httpx.TimeoutException) else "network_error"
                 last_error = AIServiceError(f"Groq network error: {type(exc).__name__}")
                 if attempt < max_attempts:
                     time.sleep(min(0.5 * attempt, 1.5))
                     continue
+                AI_ERRORS_TOTAL.labels(provider="groq", error_type=error_type).inc()
                 raise last_error from exc
 
         raise last_error or AIServiceError("Groq request failed.")

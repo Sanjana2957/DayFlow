@@ -1,4 +1,5 @@
 import logging
+import time
 from typing import Any, Optional
 
 from pymongo import MongoClient
@@ -12,7 +13,11 @@ from pymongo.errors import (
 
 from app.config import Settings
 from app.database.collections import ALL_COLLECTIONS, COLLECTION_INDEXES
-from app.monitoring.metrics import DB_CONNECTED_GAUGE
+from app.monitoring.metrics import (
+    DB_CONNECTED_GAUGE,
+    DB_ERRORS_TOTAL,
+    DB_OPERATION_DURATION_SECONDS,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +48,7 @@ class MongoDBManager:
             logger.error("MongoDB connection skipped: %s", self.last_error)
             return False
 
+        start = time.perf_counter()
         try:
             self.client = MongoClient(
                 uri,
@@ -59,6 +65,7 @@ class MongoDBManager:
             logger.info("Connected to MongoDB database '%s'.", settings.mongodb_database)
             return True
         except PyMongoError as exc:
+            DB_ERRORS_TOTAL.labels(operation="connect").inc()
             self.connected = False
             if isinstance(exc, ConfigurationError):
                 self.last_error = "MongoDB URI configuration is invalid."
@@ -75,6 +82,10 @@ class MongoDBManager:
             DB_CONNECTED_GAUGE.set(0)
             logger.error("Failed to connect to MongoDB: %s", type(exc).__name__)
             return False
+        finally:
+            DB_OPERATION_DURATION_SECONDS.labels(operation="connect").observe(
+                time.perf_counter() - start
+            )
 
     def ensure_collections_and_indexes(self) -> None:
         """Create required collections (if absent) and apply indexes."""
@@ -100,6 +111,7 @@ class MongoDBManager:
                 "status": "disconnected",
                 "detail": self.last_error or "MongoDB client not initialized.",
             }
+        start = time.perf_counter()
         try:
             self.client.admin.command("ping")
             self.connected = True
@@ -107,10 +119,15 @@ class MongoDBManager:
             DB_CONNECTED_GAUGE.set(1)
             return {"status": "connected", "database": self.db.name}
         except PyMongoError as exc:
+            DB_ERRORS_TOTAL.labels(operation="ping").inc()
             self.connected = False
             self.last_error = type(exc).__name__
             DB_CONNECTED_GAUGE.set(0)
             return {"status": "disconnected", "detail": self.last_error}
+        finally:
+            DB_OPERATION_DURATION_SECONDS.labels(operation="ping").observe(
+                time.perf_counter() - start
+            )
 
     def close(self) -> None:
         if self.client is not None:

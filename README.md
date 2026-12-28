@@ -215,6 +215,67 @@ Study questions, quizzes, exam preparation, and educational tutoring are not req
 
 ---
 
+## Live Monitoring (Prometheus & Grafana)
+
+The backend exposes a lightweight, unauthenticated Prometheus metrics endpoint at `GET /metrics` (controlled by `ENABLE_PROMETHEUS_METRICS`, enabled by default). It never exposes passwords, emails, JWTs, API keys, or user IDs in labels. Dynamic route parameters are normalized to FastAPI route templates (e.g., `/api/tasks/{task_id}`), and unmatched routes map to `/unmatched` to prevent high-cardinality labels.
+
+### Architecture
+
+- **Backend (Render):** FastAPI middleware and services export custom `planner_*` metrics plus default Python/process metrics at `https://ai-daily-planner-api.onrender.com/metrics`.
+- **Prometheus (Docker Desktop on Windows):** Scrapes `/metrics` every 15 seconds. Preserve your existing working Render scrape configuration; a commented production example is included in `monitoring/prometheus.yml`.
+- **Grafana (Docker Desktop on Windows):** Imports `monitoring/grafana/dashboards/dayflow-backend-monitoring.json` and connects to your existing Prometheus datasource (`DS_PROMETHEUS`). Provisioning templates live in `monitoring/grafana/provisioning/`.
+
+### Metrics Exported
+
+| Metric | Type | Labels | Description |
+| --- | --- | --- | --- |
+| `planner_http_requests_total` | Counter | `method`, `path`, `status_code` | Total HTTP requests handled by the API (excluding `/metrics`). |
+| `planner_http_request_duration_seconds` | Histogram | `method`, `path` | HTTP request latency buckets (`0.01s`–`10s`). |
+| `planner_auth_events_total` | Counter | `action`, `outcome` | Auth events (`register`, `login` with `success`, `failure`, `conflict`, `inactive`). |
+| `planner_database_connected` | Gauge | *(none)* | MongoDB Atlas connectivity (`1`=connected, `0`=disconnected). |
+| `planner_database_operation_duration_seconds` | Histogram | `operation` | MongoDB `connect` and `ping` latency in seconds. |
+| `planner_database_errors_total` | Counter | `operation` | MongoDB failures during `connect`, `ping`, or `request` handling. |
+| `planner_ai_requests_total` | Counter | `action`, `provider`, `outcome` | AI assistant requests grouped by action, provider, and outcome. |
+| `planner_ai_request_duration_seconds` | Histogram | `action`, `provider`, `outcome` | AI assistant request latency (`0.05s`–`30s`). |
+| `planner_ai_errors_total` | Counter | `provider`, `error_type` | Provider errors (`rate_limit`, `http_4xx`, `http_5xx`, `validation_error`, `timeout`, `network_error`, `not_configured`). |
+| `planner_ai_fallbacks_total` | Counter | `action`, `reason` | Deterministic fallback invocations by action and reason. |
+| `planner_ai_model_requests_total` | Counter | `provider`, `model`, `action`, `outcome` | Requests grouped by provider and model (`openai/gpt-oss-20b` or `deterministic-rule-based`). |
+| `planner_llm_tokens_total` | Counter | `provider`, `model`, `token_type` | `input`, `output`, and `total` tokens recorded **only** when Groq returns valid non-negative integer usage counts. |
+| `process_cpu_seconds_total` | Counter | *(none)* | Exported automatically by `prometheus_client` on Linux (Render). |
+| `process_resident_memory_bytes` | Gauge | *(none)* | Exported automatically by `prometheus_client` on Linux (Render). |
+
+### Unavailable Metrics (Reported Honestly)
+
+- **Estimated LLM API Cost (`planner_llm_estimated_cost_usd_total`):** Intentionally not emitted because authoritative pricing for Groq `openai/gpt-oss-20b` is not configured. The Grafana panel displays **No Data** rather than fabricated numbers.
+- **Process CPU/Memory on Windows local runs:** `prometheus_client`'s `ProcessCollector` requires Linux `/proc`; CPU and memory panels populate on Render (Linux) and show **No Data** when scraping a local Windows backend.
+
+### Grafana Dashboard Panels (`DayFlow Backend Monitoring`)
+
+1. Total API Requests — `sum(planner_http_requests_total)`
+2. API Requests Per Second — `sum(rate(planner_http_requests_total[5m]))`
+3. Average API Response Time — `sum(rate(planner_http_request_duration_seconds_sum[5m])) / sum(rate(planner_http_request_duration_seconds_count[5m]))`
+4. P95 API Response Time (with P50 & P99) — `histogram_quantile(0.95, sum by (le) (rate(planner_http_request_duration_seconds_bucket[5m])))`
+5. API Error Rate — `100 * (sum(rate(planner_http_requests_total{status_code=~"[45].."}[5m])) or vector(0)) / sum(rate(planner_http_requests_total[5m]))`
+6. Backend CPU Usage — `100 * rate(process_cpu_seconds_total[5m])`
+7. Backend Memory Usage — `process_resident_memory_bytes / 1024 / 1024`
+8. AI Assistant Requests — `sum by (provider, action, outcome) (rate(planner_ai_requests_total[5m]))`
+9. AI Success and Failure Rate — `100 * (sum(rate(planner_ai_requests_total{outcome="success"}[5m])) or vector(0)) / sum(rate(planner_ai_requests_total[5m]))`
+10. AI Response Time — `sum by (provider, action) (rate(planner_ai_request_duration_seconds_sum[5m])) / sum by (provider, action) (rate(planner_ai_request_duration_seconds_count[5m]))`
+11. LLM Token Usage — `sum by (model, token_type) (increase(planner_llm_tokens_total[1h]))`
+12. Estimated LLM API Cost — `sum(increase(planner_llm_estimated_cost_usd_total[24h]))` *(No Data until pricing is configured)*
+13. Authentication Events — `sum by (action, outcome) (increase(planner_auth_events_total[1h]))`
+14. MongoDB Connection Status — `planner_database_connected`
+15. API Requests by Route — `sum by (method, path, status_code) (planner_http_requests_total)`
+16. Additional panels: HTTP 4xx & 5xx Errors Over Time, AI Fallbacks & Provider Errors, Database Operation Latency & Failures, and Slowest Endpoints (P95 Latency).
+
+### Deployment Instructions
+
+1. Push the backend changes to the branch deployed on Render (`autoDeploy: true` in `render.yaml`). No new environment variables or secret changes are required (`ENABLE_PROMETHEUS_METRICS` is already `"true"`).
+2. Confirm `https://ai-daily-planner-api.onrender.com/metrics` returns the new `planner_*` metrics.
+3. In Grafana (Docker Desktop), go to **Dashboards → Import**, upload `monitoring/grafana/dashboards/dayflow-backend-monitoring.json`, and select your existing Prometheus datasource.
+
+---
+
 ## Documentation Index
 
 - [Software Requirements Specification (SRS)](docs/SRS/SRS.md)

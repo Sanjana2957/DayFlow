@@ -8,11 +8,13 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pymongo.errors import PyMongoError
+from starlette.routing import Match
 
 from app.config import get_settings
 from app.database.mongodb import mongodb_manager
 from app.monitoring.logging_config import setup_logging
 from app.monitoring.metrics import (
+    DB_ERRORS_TOTAL,
     HTTP_REQUEST_DURATION_SECONDS,
     HTTP_REQUESTS_TOTAL,
 )
@@ -74,6 +76,23 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     logger.info("Shutdown complete.")
 
 
+def _normalize_metric_path(request: Request, api_prefix: str = "") -> str:
+    """Return the low-cardinality route template for Prometheus labels."""
+    route = request.scope.get("route")
+    route_path = getattr(route, "path", None)
+    if isinstance(route_path, str) and route_path:
+        if api_prefix and request.url.path.startswith(f"{api_prefix}/") and not route_path.startswith(api_prefix):
+            return f"{api_prefix}{route_path}"
+        return route_path
+    for candidate in request.app.routes:
+        match, _child_scope = candidate.matches(request.scope)
+        if match == Match.FULL:
+            candidate_path = getattr(candidate, "path", None)
+            if isinstance(candidate_path, str) and candidate_path:
+                return candidate_path
+    return "/unmatched"
+
+
 def create_app() -> FastAPI:
     settings = get_settings()
     app = FastAPI(
@@ -113,27 +132,32 @@ def create_app() -> FastAPI:
     @app.middleware("http")
     async def observability_middleware(request: Request, call_next):
         start = time.perf_counter()
-        response = await call_next(request)
-        duration = time.perf_counter() - start
-        path = request.url.path
-        if settings.enable_prometheus_metrics and path != "/metrics":
-            HTTP_REQUESTS_TOTAL.labels(
-                method=request.method,
-                path=path,
-                status_code=str(response.status_code),
-            ).inc()
-            HTTP_REQUEST_DURATION_SECONDS.labels(
-                method=request.method,
-                path=path,
-            ).observe(duration)
-        logger.info(
-            "%s %s -> %d (%.1fms)",
-            request.method,
-            path,
-            response.status_code,
-            duration * 1000,
-        )
-        return response
+        status_code = 500
+        try:
+            response = await call_next(request)
+            status_code = response.status_code
+            return response
+        finally:
+            duration = time.perf_counter() - start
+            raw_path = request.url.path
+            if settings.enable_prometheus_metrics and raw_path != "/metrics":
+                metric_path = _normalize_metric_path(request, settings.api_prefix)
+                HTTP_REQUESTS_TOTAL.labels(
+                    method=request.method,
+                    path=metric_path,
+                    status_code=str(status_code),
+                ).inc()
+                HTTP_REQUEST_DURATION_SECONDS.labels(
+                    method=request.method,
+                    path=metric_path,
+                ).observe(duration)
+            logger.info(
+                "%s %s -> %d (%.1fms)",
+                request.method,
+                raw_path,
+                status_code,
+                duration * 1000,
+            )
 
     # Centralized exception handlers
     @app.exception_handler(AppError)
@@ -169,6 +193,7 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(PyMongoError)
     async def mongo_error_handler(_request: Request, exc: PyMongoError) -> JSONResponse:
+        DB_ERRORS_TOTAL.labels(operation="request").inc()
         logger.error("Database error: %s", type(exc).__name__)
         return JSONResponse(
             status_code=503,

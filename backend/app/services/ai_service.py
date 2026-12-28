@@ -1,6 +1,7 @@
 import json
 import logging
 import re
+import time
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
@@ -12,7 +13,13 @@ from app.ai.fallback_parser import (
     merge_clarification_context,
     parse_command_fallback,
 )
-from app.ai.groq_client import AIServiceError, GroqClient
+from app.ai.groq_client import (
+    AINotConfiguredError,
+    AIRateLimitError,
+    AIResponseValidationError,
+    AIServiceError,
+    GroqClient,
+)
 from app.ai.prompts import (
     COMMAND_PARSER_SYSTEM_PROMPT,
     GENERAL_CONVERSATION_SYSTEM_PROMPT,
@@ -32,7 +39,12 @@ from app.database.collections import (
     TASKS_COLLECTION,
     USER_PREFERENCES_COLLECTION,
 )
-from app.monitoring.metrics import AI_REQUESTS_TOTAL
+from app.monitoring.metrics import (
+    AI_FALLBACKS_TOTAL,
+    AI_MODEL_REQUESTS_TOTAL,
+    AI_REQUEST_DURATION_SECONDS,
+    AI_REQUESTS_TOTAL,
+)
 from app.schemas.ai import (
     AssistantTurn,
     AIChatRequest,
@@ -466,6 +478,51 @@ def get_ai_status(settings: Settings) -> AIStatusResponse:
     )
 
 
+def _fallback_reason_from_error(exc: Exception) -> str:
+    if isinstance(exc, AINotConfiguredError):
+        return "not_configured"
+    if isinstance(exc, AIRateLimitError):
+        return "rate_limit"
+    if isinstance(exc, AIResponseValidationError):
+        return "validation_error"
+    if "timeout" in str(exc).lower():
+        return "timeout"
+    return "provider_error"
+
+
+def _record_ai_metrics(
+    *,
+    action: str,
+    provider: str,
+    model: str,
+    outcome: str,
+    duration_seconds: Optional[float] = None,
+    fallback_reason: Optional[str] = None,
+) -> None:
+    AI_REQUESTS_TOTAL.labels(
+        action=action,
+        provider=provider,
+        outcome=outcome,
+    ).inc()
+    AI_MODEL_REQUESTS_TOTAL.labels(
+        provider=provider,
+        model=model,
+        action=action,
+        outcome=outcome,
+    ).inc()
+    if duration_seconds is not None:
+        AI_REQUEST_DURATION_SECONDS.labels(
+            action=action,
+            provider=provider,
+            outcome=outcome,
+        ).observe(duration_seconds)
+    if fallback_reason is not None:
+        AI_FALLBACKS_TOTAL.labels(
+            action=action,
+            reason=fallback_reason,
+        ).inc()
+
+
 def parse_command(
     message: str,
     settings: Settings,
@@ -478,10 +535,17 @@ def parse_command(
 
     contextual = merge_clarification_context(previous_command, message, today)
     if contextual is not None:
-        AI_REQUESTS_TOTAL.labels(action="parse_command", provider="fallback", outcome="success").inc()
+        _record_ai_metrics(
+            action="parse_command",
+            provider="fallback",
+            model="deterministic-rule-based",
+            outcome="success",
+            fallback_reason="clarification_context",
+        )
         return contextual, "fallback", True, "Clarification answer merged using the deterministic parser."
 
     if client.is_configured:
+        started = time.perf_counter()
         try:
             prompt_payload = json.dumps({
                 "today": today.isoformat(),
@@ -495,11 +559,24 @@ def parse_command(
                 user_content=prompt_payload,
                 response_model=StructuredCommand,
             )
-            AI_REQUESTS_TOTAL.labels(action="parse_command", provider="groq", outcome="success").inc()
+            _record_ai_metrics(
+                action="parse_command",
+                provider="groq",
+                model=settings.groq_model,
+                outcome="success",
+                duration_seconds=time.perf_counter() - started,
+            )
             return parsed, "groq", False, None
         except AIServiceError as exc:
             logger.warning("Groq parse_command fallback triggered: %s", type(exc).__name__)
-            AI_REQUESTS_TOTAL.labels(action="parse_command", provider="groq", outcome="fallback").inc()
+            _record_ai_metrics(
+                action="parse_command",
+                provider="groq",
+                model=settings.groq_model,
+                outcome="fallback",
+                duration_seconds=time.perf_counter() - started,
+                fallback_reason=_fallback_reason_from_error(exc),
+            )
             warning = f"Groq AI unavailable ({exc}). Using deterministic fallback parser."
             return (
                 parse_command_fallback(message, today, previous_command),
@@ -508,7 +585,13 @@ def parse_command(
                 warning,
             )
 
-    AI_REQUESTS_TOTAL.labels(action="parse_command", provider="fallback", outcome="success").inc()
+    _record_ai_metrics(
+        action="parse_command",
+        provider="fallback",
+        model="deterministic-rule-based",
+        outcome="success",
+        fallback_reason="not_configured",
+    )
     return (
         parse_command_fallback(message, today, previous_command),
         "fallback",
@@ -527,6 +610,7 @@ def get_recommendations(
     client = GroqClient(settings)
 
     if client.is_configured and ctx["tasks"]:
+        started = time.perf_counter()
         try:
             compact = {
                 "stats": ctx["stats"],
@@ -538,7 +622,13 @@ def get_recommendations(
                 user_content=json.dumps(compact),
                 response_model=_RecommendationsPayload,
             )
-            AI_REQUESTS_TOTAL.labels(action="recommendations", provider="groq", outcome="success").inc()
+            _record_ai_metrics(
+                action="recommendations",
+                provider="groq",
+                model=settings.groq_model,
+                outcome="success",
+                duration_seconds=time.perf_counter() - started,
+            )
             return AIRecommendationsResponse(
                 source="groq",
                 fallback_used=False,
@@ -547,7 +637,14 @@ def get_recommendations(
             )
         except AIServiceError as exc:
             logger.warning("Groq recommendations fallback triggered: %s", type(exc).__name__)
-            AI_REQUESTS_TOTAL.labels(action="recommendations", provider="groq", outcome="fallback").inc()
+            _record_ai_metrics(
+                action="recommendations",
+                provider="groq",
+                model=settings.groq_model,
+                outcome="fallback",
+                duration_seconds=time.perf_counter() - started,
+                fallback_reason=_fallback_reason_from_error(exc),
+            )
             warning = f"Groq AI unavailable ({exc}). Showing database-grounded deterministic recommendations."
             return AIRecommendationsResponse(
                 source="fallback",
@@ -557,7 +654,13 @@ def get_recommendations(
                 warning=warning,
             )
 
-    AI_REQUESTS_TOTAL.labels(action="recommendations", provider="fallback", outcome="success").inc()
+    _record_ai_metrics(
+        action="recommendations",
+        provider="fallback",
+        model="deterministic-rule-based",
+        outcome="success",
+        fallback_reason="no_tasks" if client.is_configured else "not_configured",
+    )
     warning = (
         None
         if ctx["tasks"] and client.is_configured
@@ -1058,9 +1161,13 @@ def handle_ai_chat(
             today,
         )
         if clarified is not None:
-            AI_REQUESTS_TOTAL.labels(
-                action="chat", provider="fallback", outcome="success"
-            ).inc()
+            _record_ai_metrics(
+                action="chat",
+                provider="fallback",
+                model="deterministic-rule-based",
+                outcome="success",
+                fallback_reason="clarification_context",
+            )
             return _handle_structured_command(
                 db=db,
                 current_user=current_user,
@@ -1105,6 +1212,7 @@ def handle_ai_chat(
                 ),
             }
         )
+        started = time.perf_counter()
         try:
             if not action_request:
                 answer = client.complete_structured(
@@ -1112,9 +1220,13 @@ def handle_ai_chat(
                     user_content=prompt_payload,
                     response_model=ConversationAnswer,
                 )
-                AI_REQUESTS_TOTAL.labels(
-                    action="chat", provider="groq", outcome="success"
-                ).inc()
+                _record_ai_metrics(
+                    action="chat",
+                    provider="groq",
+                    model=settings.groq_model,
+                    outcome="success",
+                    duration_seconds=time.perf_counter() - started,
+                )
                 return AIChatResponse(
                     source="groq",
                     fallback_used=False,
@@ -1128,9 +1240,13 @@ def handle_ai_chat(
                 response_model=AssistantTurn,
             )
             turn = _require_explicit_task_duration(turn, payload.message)
-            AI_REQUESTS_TOTAL.labels(
-                action="chat", provider="groq", outcome="success"
-            ).inc()
+            _record_ai_metrics(
+                action="chat",
+                provider="groq",
+                model=settings.groq_model,
+                outcome="success",
+                duration_seconds=time.perf_counter() - started,
+            )
             if turn.response_type == "conversation":
                 return AIChatResponse(
                     source="groq",
@@ -1170,9 +1286,14 @@ def handle_ai_chat(
             )
         except AIServiceError as exc:
             logger.warning("Groq chat request failed; fallback considered: %s", exc)
-            AI_REQUESTS_TOTAL.labels(
-                action="chat", provider="groq", outcome="fallback"
-            ).inc()
+            _record_ai_metrics(
+                action="chat",
+                provider="groq",
+                model=settings.groq_model,
+                outcome="fallback",
+                duration_seconds=time.perf_counter() - started,
+                fallback_reason=_fallback_reason_from_error(exc),
+            )
             warning = f"Groq AI unavailable ({exc})."
     else:
         warning = (
@@ -1187,6 +1308,14 @@ def handle_ai_chat(
             payload.previous_command,
         )
         if structured.intent not in ("clarification", "unknown"):
+            if not client.is_configured:
+                _record_ai_metrics(
+                    action="chat",
+                    provider="fallback",
+                    model="deterministic-rule-based",
+                    outcome="success",
+                    fallback_reason="not_configured",
+                )
             return _handle_structured_command(
                 db=db,
                 current_user=current_user,
@@ -1199,7 +1328,13 @@ def handle_ai_chat(
                 user_message=payload.message,
             )
 
-    AI_REQUESTS_TOTAL.labels(action="chat", provider="fallback", outcome="fallback").inc()
+    _record_ai_metrics(
+        action="chat",
+        provider="fallback",
+        model="deterministic-rule-based",
+        outcome="fallback",
+        fallback_reason="provider_unavailable" if client.is_configured else "not_configured",
+    )
     unavailable_reply = (
         "I can answer general questions when the Groq assistant is available. It isn't "
         "available right now, so I can't provide a reliable general-purpose answer. "

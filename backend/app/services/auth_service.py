@@ -1,7 +1,7 @@
 import logging
 from typing import Any, Dict
 
-from pymongo.errors import DuplicateKeyError
+from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from app.config import Settings
 from app.database.collections import (
@@ -78,6 +78,9 @@ def register_user(db: Any, payload: RegisterRequest, settings: Settings) -> Toke
     except DuplicateKeyError as exc:
         AUTH_EVENTS_TOTAL.labels(action="register", outcome="conflict").inc()
         raise ConflictError("An account with this email already exists.") from exc
+    except PyMongoError:
+        AUTH_EVENTS_TOTAL.labels(action="register", outcome="failure").inc()
+        raise
 
     user_doc["_id"] = result.inserted_id
     _seed_user_defaults(db, result.inserted_id, settings.default_timezone)
